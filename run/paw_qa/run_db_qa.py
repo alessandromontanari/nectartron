@@ -14,6 +14,7 @@ import programasweights as paw
 
 from utils.clean_data import render_context
 from run.paw_qa.rlhf_buffer import RLHFBuffer
+from glob import glob
 
 # --- MUST match make_training_set.py exactly ---------------------------
 CONTEXT_PREFIX = "Context:"
@@ -218,31 +219,59 @@ def qa_main():
                         help="Path to RLHF experience buffer (default: ./data/rlhf_experiences.jsonl)")
     args = parser.parse_args()
 
-    qa = PawRunQA(args.csv, args.program_id, offline=not args.online, 
-                  rlhf_buffer_path=args.rlhf_buffer)
-    
-    if args.feedback:
-        print("Interactive QA with FEEDBACK mode — empty line or Ctrl-C/Ctrl-D to quit.")
-        print("After each answer, you'll be asked if it's correct for RLHF training.")
+    setup = input("'Interactive QA' or 'statistics' mode? Leave empty for the first: ")
+
+    if setup == "":
+        setup = 'Interactive QA'
+
+    if setup == 'Interactive QA':
+        qa = PawRunQA(args.csv, args.program_id, offline=not args.online, 
+                    rlhf_buffer_path=args.rlhf_buffer)
+        
+        if args.feedback:
+            print("Interactive QA with FEEDBACK mode — empty line or Ctrl-C/Ctrl-D to quit.")
+            print("After each answer, you'll be asked if it's correct for RLHF training.")
+            while True:
+                try:
+                    question = input("\n> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not question:
+                    break
+                qa.ask_with_feedback(question)
+        else:
+            print("Interactive QA — empty line or Ctrl-C/Ctrl-D to quit.")
+            print(f"RLHF buffer: {'enabled' if qa.rlhf_buffer else 'disabled'}")
+            while True:
+                try:
+                    question = input("\n> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not question:
+                    break
+                print(qa.ask(question))
+
+    elif setup == 'statistics':
+        print("statistics — empty line or Ctrl-C/Ctrl-D to quit.")
         while True:
             try:
-                question = input("\n> ").strip()
+                from run.statistics_w_paw.count_entries import count_number_of_entries
+                available_stats = glob("./run/statistics_w_paw/*")
+                print("Here the available functions: ")
+                for ii, stat_program in enumerate(available_stats):
+                    print(ii, stat_program)
+                chosen_stat_index = int(input("Please choose the corresponding index: "))
+                chosen_stat = available_stats[chosen_stat_index]
+                if "count" in chosen_stat:
+                    csv_path = "./data/extracted_entries.csv"
+                    input_string = input("String to filter: ")
+                    column_name = input("Column to be filtered: ")
+                    print(count_number_of_entries(csv_path=csv_path, column_name=column_name, input_string=input_string))
             except (EOFError, KeyboardInterrupt):
                 break
-            if not question:
-                break
-            qa.ask_with_feedback(question)
+
     else:
-        print("Interactive QA — empty line or Ctrl-C/Ctrl-D to quit.")
-        print(f"RLHF buffer: {'enabled' if qa.rlhf_buffer else 'disabled'}")
-        while True:
-            try:
-                question = input("\n> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                break
-            if not question:
-                break
-            print(qa.ask(question))
+        raise ValueError("Only 'Interactive QA' or 'statistics' are available...")
 
 if __name__ == "__main__":
     
