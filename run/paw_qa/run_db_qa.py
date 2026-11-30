@@ -6,12 +6,14 @@ Usage:
 
 import argparse
 import re
+import logging
 
 import pandas as pd
 
 import programasweights as paw
 
 from utils.clean_data import render_context
+from run.paw_qa.rlhf_buffer import RLHFBuffer
 
 # --- MUST match make_training_set.py exactly ---------------------------
 CONTEXT_PREFIX = "Context:"
@@ -32,6 +34,8 @@ SEARCH_STOPWORDS = {
     "does", "did", "this", "that", "with", "run", "runs", "used",
     "please", "many", "much",
 }
+
+logger = logging.getLogger(__name__)
 
 
 class RunDatabase:
@@ -101,10 +105,28 @@ class RunDatabase:
 class PawRunQA:
     """Retrieval + PAW program call. Loads the program once, then serves."""
 
-    def __init__(self, csv_path, program_id, offline=True):
+    def __init__(self, csv_path, program_id, offline=True, rlhf_buffer_path=None):
         self.db = RunDatabase(csv_path)
         self.fn = paw.function(program_id, offline=offline)
         self.max_rows = 3
+        
+        # Initialize RLHF buffer for storing interactions
+        self.rlhf_buffer = RLHFBuffer(rlhf_buffer_path) if rlhf_buffer_path else None
+
+    def store_interaction(self, question: str, context: str, answer: str) -> None:
+        """Store an interaction in the RLHF buffer for later fine-tuning.
+        
+        Args:
+            question: The user's question
+            context: The retrieved context
+            answer: The model's generated answer
+        """
+        if self.rlhf_buffer:
+            self.rlhf_buffer.store_interaction(
+                question=question,
+                context=context,
+                answer=answer
+            )
 
     def ask(self, question: str):
         rows = self.db.retrieve(question, max_rows=self.max_rows)
@@ -112,7 +134,71 @@ class PawRunQA:
             return "I could not find a matching run in the database."
         context = "\n".join(render_context(r) for r in rows)
         user_input = f"{CONTEXT_PREFIX} {context}\n{QUESTION_PREFIX} {question.strip()}"
-        return self.fn(user_input)
+
+        # Generate answer
+        answer = self.fn(user_input)
+        
+        # Store interaction for RLHF (if buffer is initialized)
+        self.store_interaction(question, context, answer)
+        
+        return answer
+
+    def ask_with_feedback(self, question: str):
+        """Interactive mode with explicit user feedback for RLHF.
+        
+        Asks the user if the answer is correct and stores feedback.
+        """
+        rows = self.db.retrieve(question, max_rows=self.max_rows)
+        if not rows:
+            answer = "I could not find a matching run in the database."
+            print(answer)
+            return answer
+            
+        context = "\n".join(render_context(r) for r in rows)
+        user_input = f"{CONTEXT_PREFIX} {context}\n{QUESTION_PREFIX} {question.strip()}"
+        answer = self.fn(user_input)
+        
+        print(f"\nAnswer: {answer}")
+        
+        # Get user feedback
+        print("\nWas this answer correct? (y/n)")
+        try:
+            feedback = input("> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            feedback = ""
+        
+        if feedback == 'y':
+            # Correct answer
+            reward = 1.0
+            correct_answer = answer
+        elif feedback == 'n':
+            # Incorrect - get correct answer
+            print("Please provide the correct answer:")
+            try:
+                correct_answer = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                correct_answer = None
+            reward = 0.0
+        else:
+            # No explicit feedback
+            reward = None
+            correct_answer = None
+        
+        # Store interaction with feedback
+        if self.rlhf_buffer:
+            self.rlhf_buffer.store_interaction(
+                question=question,
+                context=context,
+                answer=answer,
+                reward=reward,
+                correct_answer=correct_answer,
+                user_feedback=feedback
+            )
+        
+        return answer
+
+
+
 
 
 def qa_main():
@@ -126,18 +212,37 @@ def qa_main():
                         help="PAW program ID (swapped adapter)")
     parser.add_argument("--online", action="store_true",
                         help="Allow network access (default: fully offline)")
+    parser.add_argument("--feedback", action="store_true",
+                        help="Enable feedback mode for RLHF data collection")
+    parser.add_argument("--rlhf-buffer", default="./data/rlhf_experiences.jsonl",
+                        help="Path to RLHF experience buffer (default: ./data/rlhf_experiences.jsonl)")
     args = parser.parse_args()
 
-    qa = PawRunQA(args.csv, args.program_id, offline=not args.online)
-    print("Interactive QA — empty line or Ctrl-C/Ctrl-D to quit.")
-    while True:
-        try:
-            question = input("\n> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not question:
-            break
-        print(qa.ask(question))
+    qa = PawRunQA(args.csv, args.program_id, offline=not args.online, 
+                  rlhf_buffer_path=args.rlhf_buffer)
+    
+    if args.feedback:
+        print("Interactive QA with FEEDBACK mode — empty line or Ctrl-C/Ctrl-D to quit.")
+        print("After each answer, you'll be asked if it's correct for RLHF training.")
+        while True:
+            try:
+                question = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not question:
+                break
+            qa.ask_with_feedback(question)
+    else:
+        print("Interactive QA — empty line or Ctrl-C/Ctrl-D to quit.")
+        print(f"RLHF buffer: {'enabled' if qa.rlhf_buffer else 'disabled'}")
+        while True:
+            try:
+                question = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not question:
+                break
+            print(qa.ask(question))
 
 if __name__ == "__main__":
     
