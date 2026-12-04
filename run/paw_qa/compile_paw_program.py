@@ -9,6 +9,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '../../config/.env.local'))
 # Path to the programs registry JSON file
 REGISTRY_FILE = os.path.normpath(os.path.join(os.path.dirname(__file__), '../../config/paw_programs.json'))
 
+# TODO: extend the examples for the stat orchestrator, with also wrong entries?
 
 def load_registry():
     """Load the existing programs registry from JSON file."""
@@ -105,7 +106,6 @@ elif program_name == "stats_orchestrator":
 
     Query: How many runs with the Camera2 were taken before 2023-01-01?
     Output: count_entries_by_category_before_date
-    
     """
 
     program_just_compiled = paw.compile(
