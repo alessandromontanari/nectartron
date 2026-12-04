@@ -22,11 +22,16 @@
 # ===========================================================================
 
 import argparse
+import json
+import os
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+
+import programasweights as paw
+
 from pathlib import Path
 
 from utils.logging_config import setup_logger, log_and_print
@@ -70,13 +75,13 @@ def validate_gguf(path: Path):
 def main():
     parser = argparse.ArgumentParser(
         description="Retrain/convert/swap the PAW QA adapter in one shot")
-    parser.add_argument("--program-id", default="e10d624883881b775f75",
-                        help="PAW program ID to retrain for (same one you compiled)")
-    # default program ID is for the following spec:
+    parser.add_argument("--program-name", default="NectarCAM Run QA",
+                        help="PAW program name to retrain for (same one you compiled)")
+    # default program ID/name is for the following spec:
     # 'Answer questions about the current run: its trigger mode, 
     # who conducted it, its date, and similar run properties.'
     # This is the program compiled by run/paw/qa/compile_paw_program.py, 
-    # should you change it, then you may want to change the default ID too
+    # should you change it, then you may want to change the default name too
     parser.add_argument("--data", default="./data/qa_context_dataset.jsonl",
                         help="Training JSONL (context-augmented)")
     parser.add_argument("--adapter-out", default="./output_adapters/qa_adapter",
@@ -98,8 +103,29 @@ def main():
                         help="Offline question to ask after the swap, e.g. --smoke-test \"Who conducted run #325?\"")
     args = parser.parse_args()
 
-    # ----- locate the compiled program in the PAW cache -----
-    program_dir = programs_dir() / args.program_id
+    # ----- locate the compiled program using the registry -----
+    # REGISTRY_FILE = os.path.normpath(os.path.join(os.path.dirname(__file__), '../config/paw_programs.json'))
+    REGISTRY_FILE = './config/paw_programs.json'
+
+    # Try to load the registry
+    if os.path.exists(REGISTRY_FILE):
+        with open(REGISTRY_FILE, 'r') as f:
+            registry = json.load(f)
+        
+        # Find program by name
+        chosen_program_id = None
+        for program_id, program_info in registry.items():
+            if program_info.get('name') == args.program_name:
+                chosen_program_id = program_id
+                break
+        
+        if chosen_program_id is None:
+            raise SystemExit(f"✗ Program '{args.program_name}' not found in registry ({REGISTRY_FILE}).")
+    else:
+        raise SystemExit(f"✗ Registry file not found: {REGISTRY_FILE}. Compile programs first using compile_paw_program.py")
+
+    program_dir = programs_dir() / chosen_program_id
+
     if not (program_dir / "prompt_template.txt").is_file():
         raise SystemExit(
             f"✗ No cached program at {program_dir}.\n"
@@ -147,12 +173,11 @@ def main():
     # ----- 5) smoke test (optional, fully offline) -----
     if args.smoke_test:
         log_and_print(logger, "\n=== Offline smoke test ===")
-        import programasweights as paw
-        fn = paw.function(args.program_id, offline=True)
+        fn = paw.function(chosen_program_id, offline=True)
         log_and_print(logger, f"  Q: {args.smoke_test}")
         log_and_print(logger, f"  A: {fn(args.smoke_test)}")
 
-    log_and_print(logger, f"\n✅ Redeploy complete: program {args.program_id} now runs {gguf}")
+    log_and_print(logger, f"\n✅ Redeploy complete: program {chosen_program_id} now runs {gguf}")
 
 # Entry point for the copied-out file:
 if __name__ == "__main__": 
