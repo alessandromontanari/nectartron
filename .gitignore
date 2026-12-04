@@ -23,6 +23,7 @@ data/
 obsolete/
 config/.env.local
 tools
+config/paw_programs.json
 
 # WIP guides
 FINETUNE_GUIDE.md
