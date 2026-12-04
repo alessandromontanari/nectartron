@@ -5,6 +5,9 @@ Usage:
 """
 
 import argparse
+import inspect
+import json
+import os
 import re
 import logging
 
@@ -199,18 +202,17 @@ class PawRunQA:
         return answer
 
 
-
-
-
 def qa_main():
     parser = argparse.ArgumentParser(
         description="Ask questions about your runs database via the PAW program")
     parser.add_argument("--csv", required=False, 
                         default="./data/extracted_entries.csv",
                         help="Database CSV, one row per run")
-    parser.add_argument("--program-id", required=False, 
-                        default="e10d624883881b775f75", 
-                        help="PAW program ID (swapped adapter)")
+    parser.add_argument("--qa-program-name", default="NectarCAM Run QA", required=False,  
+                        help="PAW program for QA (default: NectarCAM Run QA)")
+    parser.add_argument("--orchestrator-program-name", 
+                        default="NectarCAM stats orchestrator", required=False,
+                        help="PAW program for statistics orchestrator (default: NectarCAM stats orchestrator)")
     parser.add_argument("--online", action="store_true",
                         help="Allow network access (default: fully offline)")
     parser.add_argument("--feedback", action="store_true",
@@ -225,7 +227,24 @@ def qa_main():
         setup = 'Interactive QA'
 
     if setup == 'Interactive QA':
-        qa = PawRunQA(args.csv, args.program_id, offline=not args.online, 
+        REGISTRY_FILE = './config/paw_programs.json'
+        if os.path.exists(REGISTRY_FILE):
+            with open(REGISTRY_FILE, 'r') as f:
+                registry = json.load(f)
+            
+            # Find program by name
+            qa_program_id = None
+            for program_id, program_info in registry.items():
+                if program_info.get('name') == args.qa_program_name:
+                    qa_program_id = program_id
+                    break
+            
+            if qa_program_id is None:
+                raise SystemExit(f"✗ Program '{args.qa_program_name}' not found in registry ({REGISTRY_FILE}).")
+        else:
+            raise SystemExit(f"✗ Registry file not found: {REGISTRY_FILE}. Compile programs first using compile_paw_program.py")
+        
+        qa = PawRunQA(args.csv, qa_program_id, offline=not args.online, 
                     rlhf_buffer_path=args.rlhf_buffer)
         
         if args.feedback:
@@ -252,21 +271,118 @@ def qa_main():
                 print(qa.ask(question))
 
     elif setup == 'statistics':
+        REGISTRY_FILE = './config/paw_programs.json'
+        if os.path.exists(REGISTRY_FILE):
+            with open(REGISTRY_FILE, 'r') as f:
+                registry = json.load(f)
+            
+            # Find program by name
+            orchestrator_program_id = None
+            for program_id, program_info in registry.items():
+                if program_info.get('name') == args.orchestrator_program_name:
+                    orchestrator_program_id = program_id
+                    break
+            
+            if orchestrator_program_id is None:
+                raise SystemExit(f"✗ Program '{args.orchestrator_program_name}' not found in registry ({REGISTRY_FILE}).")
+        else:
+            raise SystemExit(f"✗ Registry file not found: {REGISTRY_FILE}. Compile programs first using compile_paw_program.py")
         print("statistics — empty line or Ctrl-C/Ctrl-D to quit.")
+        
+        # Import filters module and get all filter functions
+        from run.statistics_w_paw import filters
+        
+        # Initialize PAW orchestrator function
+        orchestrator_fn = paw.function(orchestrator_program_id, offline=not args.online)
+        
+        # Get all callable functions from filters module that don't start with _
+        filter_functions = [
+            (name, func) for name, func in inspect.getmembers(filters)
+            if inspect.isfunction(func) and not name.startswith('_')
+        ]
+        
+        # Create a mapping from function name to (name, func) tuple
+        filter_map = {name: (name, func) for name, func in filter_functions}
+        
         while True:
             try:
-                from run.statistics_w_paw.count_entries import count_number_of_entries
-                available_stats = glob("./run/statistics_w_paw/*")
-                print("Here the available functions: ")
-                for ii, stat_program in enumerate(available_stats):
-                    print(ii, stat_program)
-                chosen_stat_index = int(input("Please choose the corresponding index: "))
-                chosen_stat = available_stats[chosen_stat_index]
-                if "count" in chosen_stat:
-                    csv_path = "./data/extracted_entries.csv"
-                    input_string = input("String to filter: ")
-                    column_name = input("Column to be filtered: ")
-                    print(count_number_of_entries(csv_path=csv_path, column_name=column_name, input_string=input_string))
+                # Get user query
+                query = input("\nEnter your statistics query (or 'q' to quit): ").strip()
+                
+                if query.lower() == 'q':
+                    break
+                
+                if not query:
+                    print("Please enter a valid query.")
+                    continue
+                
+                # Use PAW orchestrator to decide which filter to use
+                print(f"\nProcessing query: '{query}'")
+                filter_name = orchestrator_fn(query).strip()
+                
+                # Check if the orchestrator returned a valid filter name
+                if filter_name not in filter_map:
+                    print(f"\nError: Orchestrator returned unknown filter '{filter_name}'")
+                    print(f"Available filters: {list(filter_map.keys())}")
+                    # Fall back to manual selection
+                    print("\nFalling back to manual selection...")
+                    print("\nAvailable filter functions:")
+                    for idx, (name, _) in enumerate(filter_functions):
+                        print(f"  {idx}: {name}")
+                    chosen_idx = input("\nSelect a function by index: ").strip()
+                    if not chosen_idx.isdigit():
+                        print("Invalid selection.")
+                        continue
+                    chosen_idx = int(chosen_idx)
+                    if chosen_idx < 0 or chosen_idx >= len(filter_functions):
+                        print(f"Invalid index. Please choose between 0 and {len(filter_functions)-1}.")
+                        continue
+                    filter_name, func = filter_functions[chosen_idx]
+                else:
+                    filter_name, func = filter_map[filter_name]
+                
+                print(f"Selected filter: {filter_name}")
+                
+                # Get function signature
+                sig = inspect.signature(func)
+                params = list(sig.parameters.keys())
+                
+                # Prepare arguments based on function signature
+                args_dict = {}
+                
+                # Map parameter names to user-friendly prompts
+                prompt_map = {
+                    'csv_path': 'CSV path (default: ./data/extracted_entries.csv): ',
+                    'column_name': 'Column to filter: ',
+                    'input_string': 'String to filter: ',
+                    'date_column': 'Date column: ',
+                    'input_date': 'Input date (e.g., 2026-07-09): ',
+                    'category_column': 'Category column: ',
+                    'category_value': 'Category value (e.g., DataRun): ',
+                }
+                
+                for param in params:
+                    prompt = prompt_map.get(param, f"{param}: ")
+                    user_input = input(prompt).strip()
+                    
+                    # Use default for csv_path if empty
+                    if param == 'csv_path' and not user_input:
+                        user_input = args.csv
+                    
+                    if not user_input:
+                        raise ValueError(f"Value for {param} cannot be empty")
+                    args_dict[param] = user_input
+                
+                # Call the function with collected arguments
+                result = func(**args_dict)
+                
+                # Display result
+                if isinstance(result, pd.DataFrame):
+                    print(f"\nFiltered {len(result)} entries")
+                    print(result.head())
+                else:
+                    print(f"\nResult: {result}")
+                    
             except (EOFError, KeyboardInterrupt):
                 break
 
